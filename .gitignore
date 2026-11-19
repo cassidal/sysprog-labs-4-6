@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+**/target/
+**/.idea/
+**/.vs/
+**/__pycache__/
+*.pyc
+*.user
+*.iml
+.DS_Store

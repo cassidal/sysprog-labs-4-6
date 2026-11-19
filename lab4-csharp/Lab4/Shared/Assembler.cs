@@ -1,0 +1,667 @@
+using System.Text.RegularExpressions;
+using Sysprog.Shared.Dto;
+using Sysprog.Shared.Exceptions;
+using Sysprog.Shared.Helpers;
+using Sysprog.Shared.Structure;
+using static Sysprog.Shared.Helpers.Numbers;
+
+namespace Sysprog.Shared;
+
+public class Assembler
+{
+    public const string UnresolvedOperand = "FFFFFF";
+
+    private const int MaxAddress = 0xFFFFFF;
+    private const int MaxWord = 0xFFFFFF;
+    private const int MaxByte = 0xFF;
+    private const int MaxRecordLength = 0xFF;
+    private const int WordSize = 3;
+
+    private const int AddressingValue = 0;
+    private const int AddressingLabel = 1;
+
+    private const int MaxLabelLength = 10;
+    private static readonly Regex LabelPattern = new(@"\A[A-Za-z][A-Za-z0-9_]*\z");
+    private static readonly string[] Directives = ["START", "END", "WORD", "BYTE", "RESB", "RESW"];
+
+    private List<Command> commands = new()
+    {
+            new Command("JMP", 0x01, 4),
+            new Command("LOADR1", 0x02, 4),
+            new Command("LOADR2", 0x03, 4),
+            new Command("ADD", 0x04, 2),
+            new Command("SAVER1", 0x05, 4),
+            new Command("INT", 0x06, 2),
+            new Command("SUB", 0x07, 2),
+            new Command("MUL", 0x08, 2),
+            new Command("CALL", 0x09, 4),
+            new Command("RET", 0x0A, 1)
+    };
+
+    private readonly Dictionary<string, Symbol> symbolTable = new();
+    private readonly List<string> objectCode = new();
+    private List<List<string>> source = new();
+    private List<CodeLine>? tableLines;
+    private int? loadAddress;
+    private int nextLine;
+    private bool started;
+    private bool finished;
+    private bool failed;
+    private string? programName;
+    private int startAddress;
+    private int entryAddress;
+    private int locationCounter;
+
+    private sealed class Symbol(string name)
+    {
+        public string Name { get; } = name;
+        public int? Address { get; set; }
+        public List<PendingReference> PendingReferences { get; } = new();
+    }
+
+    private sealed record PendingReference(int CommandAddress, int RecordIndex);
+
+    public IReadOnlyList<Command> Commands => commands.AsReadOnly();
+    public IReadOnlyList<SymbolicName> GetSymbolTable() => symbolTable.Values
+        .Select(s => new SymbolicName(s.Name, s.Address,
+            s.PendingReferences.Select(r => r.CommandAddress).ToArray())).ToArray();
+    public IReadOnlyList<string> GetObjectCode() => objectCode.ToArray();
+    public int EntryAddress => entryAddress;
+    public bool IsFinished => finished;
+    public int NextLine => nextLine;
+    public int LineCount => source.Count;
+
+    public void SetCommands(List<CommandDto> table)
+    {
+        if (table.Count == 0)
+            throw new AssemblerException("Таблица кодов операций пуста");
+
+        List<Command> newCommands = table.Select(Command.FromDto).ToList();
+
+        RequireUnique(newCommands, c => c.Name.ToUpperInvariant(), "Все имена команд должны быть уникальными");
+        if (newCommands.Any(c => IsDirective(c.Name) || Operands.IsRegister(c.Name)))
+            throw new AssemblerException("Имена команд не должны совпадать с именами директив и регистров");
+        RequireUnique(newCommands, c => c.Code, "Все коды команд должны быть уникальными");
+
+        commands = newCommands;
+    }
+
+    public IReadOnlyList<int> ResetFromTable(List<List<string>> rows, string? loadAddressText = null)
+    {
+        var table = TableInput.ReadSource(rows);
+        Reset(table.Lines, loadAddressText);
+        tableLines = table.Fields;
+        return table.RowIndices;
+    }
+
+    public void Reset(List<List<string>> source)
+    {
+        Reset(source, null);
+    }
+
+    public void Reset(List<List<string>> source, string? loadAddressText)
+    {
+        this.source = source.Select(words => words.ToList()).ToList();
+        tableLines = null;
+        symbolTable.Clear();
+        objectCode.Clear();
+        nextLine = 0;
+        started = false;
+        finished = false;
+        failed = false;
+        programName = null;
+        startAddress = 0;
+        entryAddress = 0;
+        locationCounter = 0;
+
+        try
+        {
+            loadAddress = ParseLoadAddress(loadAddressText);
+        }
+        catch (AssemblerException)
+        {
+            failed = true;
+            throw;
+        }
+    }
+
+    public bool Step()
+    {
+        if (failed)
+            throw new AssemblerException("Ассемблирование остановлено из-за ошибки: исправьте её и нажмите «Сброс»");
+        if (finished)
+            return true;
+
+        try
+        {
+            ProcessNextLine();
+        }
+        catch (AssemblerException)
+        {
+            failed = true;
+            throw;
+        }
+        return finished;
+    }
+
+    public IReadOnlyList<string> Run()
+    {
+        while (!Step())
+        {
+        }
+        return GetObjectCode();
+    }
+
+    private void ProcessNextLine()
+    {
+        if (source.Count == 0)
+            throw new AssemblerException("Исходный текст пуст: программа должна начинаться с директивы START");
+        if (nextLine >= source.Count)
+            throw new AssemblerException("Не найдена директива END (точка входа в программу).");
+
+        List<string> words = source[nextLine];
+        string text = string.Join(" ", words);
+        CodeLine line = tableLines == null ? ParseSourceLine(words) : ParseTableLine(tableLines[nextLine], text);
+
+        if (!started && line.Command != "START")
+            throw Error("Программа должна начинаться с директивы START", text);
+        if (line.Command == "END" && line.Label != null)
+            throw Error("Перед директивой END не должно быть метки: она указывала бы за пределы программы", text);
+
+        if (started && line.Label != null)
+            DefineSymbol(line.Label, text);
+
+        switch (line.Command)
+        {
+            case "START": ProcessStart(line, text); break;
+            case "END": ProcessEnd(line, text); break;
+            case "WORD": ProcessWord(line, text); break;
+            case "BYTE": ProcessByte(line, text); break;
+            case "RESB": case "RESW": ProcessReserve(line, text); break;
+            default: ProcessCommand(line, text); break;
+        }
+
+        nextLine++;
+    }
+
+    private static int? ParseLoadAddress(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return null;
+
+        int? address = Numbers.ParseHex(text.Trim());
+        if (address == null || address == 0 || address > MaxAddress)
+            throw new AssemblerException("Адрес загрузки должен быть 16-ричным числом от 1 до FFFFFF: " + text.Trim());
+
+        return address.Value;
+    }
+
+    private void ProcessStart(CodeLine line, string text)
+    {
+        if (started)
+            throw Error("START должен быть единственным, в начале исходного кода", text);
+        if (line.SecondOperand != null)
+            throw Error("Ожидается один операнд, но найдено два", text);
+        if (line.Label == null)
+            throw Error("Перед директивой START должна быть метка (имя программы)", text);
+
+        startAddress = loadAddress ?? ParseStartAddress(line.FirstOperand, text);
+        locationCounter = startAddress;
+        programName = line.Label;
+        started = true;
+
+        objectCode.Add("H " + programName + " " + Hex(startAddress, 6));
+    }
+
+    private static int ParseStartAddress(string? operand, string text)
+    {
+        if (operand == null)
+            throw Error("Не задан адрес загрузки: укажите его в поле «Адрес загрузки» или операндом START", text);
+
+        int? address = Numbers.ParseHex(operand);
+        if (address == null)
+            throw Error("Невозможно преобразовать операнд START в 16-ричный адрес", text);
+        if (address > MaxAddress)
+            throw Error("Адрес начала программы выходит за границы памяти (1-FFFFFF)", text);
+        if (address == 0)
+            throw Error("Адрес начала программы не может быть равен нулю", text);
+
+        return address.Value;
+    }
+
+    private void ProcessEnd(CodeLine line, string text)
+    {
+        if (line.SecondOperand != null)
+            throw Error("Ожидается максимум один операнд, но найдено два", text);
+        if (locationCounter == startAddress)
+            throw Error("Программа не содержит ни одной команды или данных", text);
+
+        entryAddress = ResolveEntryAddress(line.FirstOperand, text);
+        if (!IsInsideProgram(entryAddress))
+            throw Error("Адрес входа в программу должен лежать в её пределах ("
+                    + Hex(startAddress, 6) + "-" + Hex(locationCounter - 1, 6) + ")", text);
+
+        RequireAllSymbolsDefined(text);
+
+        if (nextLine + 1 < source.Count)
+            throw Error("Текст после директивы END", string.Join(" ", source[nextLine + 1]));
+
+        objectCode[0] = objectCode[0] + " " + Hex(locationCounter - startAddress, 6);
+        objectCode.Add("E " + Hex(entryAddress, 6));
+        finished = true;
+    }
+
+    private int ResolveEntryAddress(string? operand, string text)
+    {
+        if (operand == null)
+            return startAddress;
+
+        Symbol? symbol = IsLabel(operand) ? FindSymbol(operand) : null;
+        if (symbol != null && symbol.Address != null)
+            return symbol.Address.Value;
+        if (symbol != null)
+            throw Error("Метка точки входа " + symbol.Name + " не определена в программе", text);
+
+        int? address = Numbers.ParseHex(operand);
+        if (address != null)
+            return address.Value;
+
+        if (IsLabel(operand))
+            throw Error("Метка точки входа не найдена в ТСИ", text);
+        throw Error("Невозможно преобразовать операнд END в метку или 16-ричный адрес входа в программу", text);
+    }
+
+    private void RequireAllSymbolsDefined(string text)
+    {
+        string undefined = string.Join("; ", symbolTable.Values
+            .Where(s => s.Address == null)
+            .Select(s => s.Name + " (ссылки из команд по адресам "
+                + string.Join(", ", s.PendingReferences.Select(r => Hex(r.CommandAddress, 6))) + ")"));
+
+        if (undefined.Length != 0)
+            throw Error("К директиве END остались неопределёнными метки, на которые есть ссылки: " + undefined, text);
+    }
+
+    private bool IsInsideProgram(int address)
+    {
+        return address >= startAddress && address < locationCounter;
+    }
+
+    private void ProcessWord(CodeLine line, string text)
+    {
+        RequireOneOperand(line, text);
+        int value = ParseDecimal(line.FirstOperand, 0, MaxWord, text);
+
+        Emit(WordSize, Hex(value, 6), text);
+    }
+
+    private void ProcessByte(CodeLine line, string text)
+    {
+        RequireOneOperand(line, text);
+        string operand = line.FirstOperand!;
+
+        if (Operands.IsCharacterString(operand))
+        {
+            string symbols = Operands.Content(operand);
+            EmitString(symbols.Length, Operands.ToAsciiHex(symbols), text);
+            return;
+        }
+
+        if (Operands.IsHexString(operand))
+        {
+            string digits = Operands.Content(operand).ToUpperInvariant();
+            EmitString(digits.Length / 2, digits, text);
+            return;
+        }
+
+        if (Numbers.ParseDecimal(operand) == null)
+            throw Error("Невозможно преобразовать первый операнд в число, символьную или шестнадцатеричную строку", text);
+
+        int value = ParseDecimal(operand, 0, MaxByte, text);
+        Emit(1, Hex(value, 2), text);
+    }
+
+    private void ProcessReserve(CodeLine line, string text)
+    {
+        RequireOneOperand(line, text);
+        bool words = line.Command == "RESW";
+        int count = ParseDecimal(line.FirstOperand, 1, words ? MaxRecordLength / WordSize : MaxRecordLength, text);
+
+        Emit(words ? count * WordSize : count, null, text);
+    }
+
+    private void EmitString(int size, string? code, string text)
+    {
+        if (size > MaxRecordLength)
+            throw Error("Длина строки не должна превышать " + MaxRecordLength + " байт (сейчас " + size + ")", text);
+        Emit(size, code, text);
+    }
+
+    private void ProcessCommand(CodeLine line, string text)
+    {
+        Command? command = FindCommand(line.Command);
+        if (command == null)
+            throw Error("Неизвестная команда", text);
+
+        switch (command.Length)
+        {
+            case 1: ProcessCommandWithoutOperands(command, line, text); break;
+            case 2: ProcessShortCommand(command, line, text); break;
+            default: ProcessLongCommand(command, line, text); break;
+        }
+    }
+
+    private void ProcessCommandWithoutOperands(Command command, CodeLine line, string text)
+    {
+        if (line.FirstOperand != null)
+            throw Error("Ожидается ноль операндов", text);
+
+        Emit(command.Length, Opcode(command, AddressingValue), text);
+    }
+
+    private void ProcessShortCommand(Command command, CodeLine line, string text)
+    {
+        string? first = line.FirstOperand;
+        string? second = line.SecondOperand;
+
+        if (first == null)
+            throw Error("Ожидается минимум один операнд, но было получено ноль", text);
+
+        if (second != null)
+        {
+            if (!Operands.IsRegister(first) || !Operands.IsRegister(second))
+                throw Error("Неверный формат команды. Ожидалось два регистра", text);
+
+            Emit(command.Length, Opcode(command, AddressingValue)
+                    + Hex(Operands.RegisterNumber(first.ToUpperInvariant()), 1)
+                    + Hex(Operands.RegisterNumber(second.ToUpperInvariant()), 1), text);
+            return;
+        }
+
+        int value = ParseDecimal(first, 0, MaxByte, text);
+        Emit(command.Length, Opcode(command, AddressingValue) + Hex(value, 2), text);
+    }
+
+    private void ProcessLongCommand(Command command, CodeLine line, string text)
+    {
+        RequireOneOperand(line, text);
+        string operand = line.FirstOperand!;
+
+        if (Operands.IsRelative(operand))
+            throw Error("Относительная адресация [метка] не поддерживается в абсолютном формате:"
+                    + " запишите метку без квадратных скобок", text);
+
+        if (LooksLikeLabel(operand))
+        {
+            ProcessLabelOperand(command, operand, text);
+            return;
+        }
+
+        int? value = Numbers.ParseDecimal(operand);
+        if (value == null || value > MaxWord)
+            throw Error("Недопустимое значение операнда", text);
+
+        Emit(command.Length, Opcode(command, AddressingValue) + Hex(value.Value, 6), text);
+    }
+
+    private void ProcessLabelOperand(Command command, string operand, string text)
+    {
+        string? problem = LabelProblem(operand);
+        if (problem != null)
+            throw Error("Операнд не может быть меткой. " + problem, text);
+
+        Symbol? symbol = FindSymbol(operand);
+        if (symbol != null && symbol.Address != null)
+        {
+            Emit(command.Length, Opcode(command, AddressingLabel) + Hex(symbol.Address.Value, 6), text);
+            return;
+        }
+
+        if (symbol == null)
+        {
+            symbol = new Symbol(operand.ToUpperInvariant());
+            symbolTable.Add(symbol.Name, symbol);
+        }
+
+        int commandAddress = locationCounter;
+        Emit(command.Length, Opcode(command, AddressingLabel) + UnresolvedOperand, text);
+        symbol.PendingReferences.Add(new PendingReference(commandAddress, objectCode.Count - 1));
+    }
+
+    private static string Opcode(Command command, int addressing)
+    {
+        return Hex(command.Code << 2 | addressing, 2);
+    }
+
+    private void Emit(int size, string? code, string text)
+    {
+        if ((long)locationCounter + size - 1 > MaxAddress)
+            throw Error("Произошло переполнение выделенной памяти", text);
+
+        objectCode.Add("T " + Hex(locationCounter, 6) + " " + Hex(size, 2) + (code == null ? "" : " " + code));
+        locationCounter += size;
+    }
+
+    private void DefineSymbol(string label, string text)
+    {
+        Symbol? symbol = FindSymbol(label);
+        if (symbol != null && symbol.Address != null)
+            throw Error("Такая метка уже есть в ТСИ", text);
+
+        if (symbol == null)
+        {
+            symbol = new Symbol(label);
+            symbolTable.Add(label, symbol);
+        }
+
+        symbol.Address = locationCounter;
+        ResolvePendingReferences(symbol);
+    }
+
+    private void ResolvePendingReferences(Symbol symbol)
+    {
+        string address = Hex(symbol.Address!.Value, 6);
+        foreach (PendingReference reference in symbol.PendingReferences)
+        {
+            string record = objectCode[reference.RecordIndex];
+            objectCode[reference.RecordIndex] = record[..(record.Length - address.Length)] + address;
+        }
+        symbol.PendingReferences.Clear();
+    }
+
+    private CodeLine ParseTableLine(CodeLine line, string text)
+    {
+        // В таблице положение метки и команды задано колонками, а не угадывается по словам.
+        if (line.Label != null && !IsLabel(line.Label))
+            throw Error(LabelProblem(line.Label) ?? "Некорректная метка: " + line.Label, text);
+        if (!IsCommandOrDirective(line.Command))
+            throw UnknownCommandError(line.Command, text);
+        return line;
+    }
+
+    private CodeLine ParseSourceLine(List<string> words)
+    {
+        string first = words[0];
+        string second = words.Count > 1 ? words[1] : "";
+        string? third = words.Count > 2 ? words[2] : null;
+        string? fourth = words.Count > 3 ? words[3] : null;
+
+        switch (words.Count)
+        {
+            case 1:
+                if (IsCommand(first) || first.Equals("END", StringComparison.OrdinalIgnoreCase))
+                    return new CodeLine(null, first.ToUpperInvariant(), null, null);
+                break;
+            case 2:
+                if (IsLabel(first) && (IsCommand(second) || second.Equals("START", StringComparison.OrdinalIgnoreCase) || second.Equals("END", StringComparison.OrdinalIgnoreCase)))
+                    return new CodeLine(first.ToUpperInvariant(), second.ToUpperInvariant(), null, null);
+                if (IsCommand(first) || IsDirective(first))
+                    return new CodeLine(null, first.ToUpperInvariant(), second, null);
+                break;
+            case 3:
+                if (IsLabel(first) && (IsCommand(second) || IsDirective(second)))
+                    return new CodeLine(first.ToUpperInvariant(), second.ToUpperInvariant(), third, null);
+                if (IsCommand(first))
+                    return new CodeLine(null, first.ToUpperInvariant(), second, third);
+                break;
+            case 4:
+                if (IsLabel(first) && IsCommand(second))
+                    return new CodeLine(first.ToUpperInvariant(), second.ToUpperInvariant(), third, fourth);
+                break;
+        }
+
+        throw MalformedLineError(words);
+    }
+
+    private AssemblerException MalformedLineError(List<string> words)
+    {
+        string text = string.Join(" ", words);
+        string first = words[0];
+        string? second = words.Count > 1 ? words[1] : null;
+
+        if (words.Count > 4)
+            return Error("Слишком много слов в строке: ожидается [метка] команда [операнд1] [операнд2]", text);
+
+        if (second != null && (!IsCommandOrDirective(first) || IsCommandOrDirective(second)))
+        {
+            string? reason = LabelProblem(first);
+            if (reason != null)
+                return Error(reason, text);
+        }
+
+        if (IsCommandOrDirective(first))
+            return Error("Неверное количество операндов для " + first.ToUpperInvariant(), text);
+
+        if (second != null && IsCommandOrDirective(second))
+        {
+            if (IsLabel(first))
+                return Error("Неверное количество операндов для " + second.ToUpperInvariant(), text);
+            return Error("Некорректная метка \"" + first + "\": метка должна начинаться с латинской буквы"
+                    + " и состоять из латинских букв, цифр и _", text);
+        }
+
+        if (second != null && IsLabel(first))
+        {
+            string? command = words.Skip(2).FirstOrDefault(IsCommandOrDirective);
+            if (command != null)
+                return Error("Лишнее слово \"" + second + "\" между меткой и командой " + command.ToUpperInvariant(), text);
+            if (!LooksLikeOperand(second))
+                return UnknownCommandError(second, text);
+        }
+
+        return UnknownCommandError(first, text);
+    }
+
+    private AssemblerException UnknownCommandError(string word, string text)
+    {
+        if (LabelPattern.IsMatch(word))
+            return Error("Неизвестная команда: \"" + word + "\"", text);
+
+        string message = "Неизвестная команда: \"" + word + "\" — имя команды должно начинаться с латинской буквы"
+                + " и состоять из латинских букв и цифр";
+
+        string upper = word.ToUpperInvariant();
+        string? known = commands.Select(c => c.Name).Concat(Directives)
+                .Select(name => name.ToUpperInvariant())
+                .Where(name => upper.Length > name.Length && upper.EndsWith(name, StringComparison.Ordinal))
+                .OrderByDescending(name => name.Length).FirstOrDefault();
+        if (known != null)
+            message += ". Лишние символы \"" + word[..(word.Length - known.Length)] + "\" перед " + known;
+
+        return Error(message, text);
+    }
+
+    private bool IsCommandOrDirective(string word)
+    {
+        return IsCommand(word) || IsDirective(word);
+    }
+
+    private static bool LooksLikeOperand(string word)
+    {
+        return LabelPattern.IsMatch(word)
+                || Numbers.ParseDecimal(word) != null
+                || Operands.IsCharacterString(word)
+                || Operands.IsHexString(word)
+                || Operands.IsRelative(word);
+    }
+
+    private string? LabelProblem(string word)
+    {
+        if (!LabelPattern.IsMatch(word))
+            return null;
+        if (word.Length > MaxLabelLength)
+            return "Длина метки не должна превышать " + MaxLabelLength + " символов: \"" + word + "\"";
+        if (Operands.IsRegister(word))
+            return "Имя метки не должно совпадать с именем регистра: \"" + word + "\"";
+        if (IsCommand(word))
+            return "Имя метки не должно совпадать с именем команды: \"" + word + "\"";
+        if (IsDirective(word))
+            return "Имя метки не должно совпадать с именем директивы: \"" + word + "\"";
+        return null;
+    }
+
+    private Symbol? FindSymbol(string name)
+    {
+        return symbolTable.GetValueOrDefault(name.ToUpperInvariant());
+    }
+
+    private Command? FindCommand(string name)
+    {
+        return commands.FirstOrDefault(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private bool IsCommand(string word)
+    {
+        return FindCommand(word) != null;
+    }
+
+    private static bool IsDirective(string word)
+    {
+        return Directives.Contains(word.ToUpperInvariant());
+    }
+
+    private bool IsLabel(string word)
+    {
+        return word.Length <= MaxLabelLength
+                && LabelPattern.IsMatch(word)
+                && !Operands.IsRegister(word)
+                && !IsCommand(word)
+                && !IsDirective(word);
+    }
+
+    private bool LooksLikeLabel(string word)
+    {
+        return LabelPattern.IsMatch(word);
+    }
+
+    private static void RequireOneOperand(CodeLine line, string text)
+    {
+        if (line.FirstOperand == null)
+            throw Error("Ожидается один операнд, но было получено ноль", text);
+        if (line.SecondOperand != null)
+            throw Error("Ожидается один операнд, но найдено два", text);
+    }
+
+    private static int ParseDecimal(string? operand, int min, int max, string text)
+    {
+        int? value = Numbers.ParseDecimal(operand);
+        if (value == null)
+            throw Error("Невозможно преобразовать первый операнд в число", text);
+        if (value < min || value > max)
+            throw Error("Значение первого операнда выходит за границы допустимого диапазона (" + min + "-" + max + ")", text);
+        return value.Value;
+    }
+
+    private static void RequireUnique<T>(List<Command> commands, Func<Command, T> key, string message)
+    {
+        HashSet<T> seen = new();
+        foreach (Command command in commands)
+            if (!seen.Add(key(command)))
+                throw new AssemblerException(message);
+    }
+
+    private static AssemblerException Error(string message, string text)
+    {
+        return new AssemblerException(message + ": " + text);
+    }
+}
