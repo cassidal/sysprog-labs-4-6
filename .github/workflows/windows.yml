@@ -1,0 +1,29 @@
+name: Windows Forms
+
+on:
+  push:
+    branches: [main, fix/winforms-startup]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Check assembler cores
+        shell: pwsh
+        run: |
+          foreach ($lab in 4, 5, 6) {
+            dotnet run --project "lab$lab-csharp/Lab$lab.Tests/Lab$lab.Tests.csproj"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Check real Windows Forms startup
+        run: dotnet run --project windows-tests/Windows.Tests.csproj
