@@ -38,4 +38,4 @@ dotnet build Lab6.sln -p:EnableWindowsTargeting=true
 python3 Lab6.Tests/Tools/generate_reference.py
 ```
 
-Окно Windows Forms на macOS не запускается; проверена его компиляция. Общий отчёт: [README каталога remake](../README.md).
+Окно Windows Forms на macOS не запускается. Проверка создания и показа окна выполняется на Windows в GitHub Actions; её можно [запустить локально](../windows-tests/README.md). Общий отчёт: [README каталога remake](../README.md).
