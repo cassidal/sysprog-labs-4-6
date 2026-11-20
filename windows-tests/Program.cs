@@ -44,6 +44,10 @@ internal static class Program
                     mode.SelectedIndex = index;
                     reset.PerformClick();
                     Require(run.Enabled && step.Enabled, "Changing addressing mode must allow assembly");
+                    var assembler = Field<object>(form, "_assembler");
+                    var actualMode = assembler.GetType().GetProperty("AddressingMode")!.GetValue(assembler)!.ToString();
+                    Require(actualMode == new[] { "Mixed", "DirectOnly", "RelativeOnly" }[index],
+                        "Selected addressing mode must be passed to the assembler");
                     step.PerformClick();
                     Require(errors.TextLength == 0, "START failed: " + errors.Text);
                     Require(output.Rows.Count == 1, "First step must produce the header");

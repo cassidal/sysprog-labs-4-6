@@ -35,6 +35,11 @@ public sealed class MainWindow : Form
     private bool _needsReset;
     private List<int> _sourceRowIndices = new();
 
+    private sealed record ModeOption(AddressingMode Value)
+    {
+        public override string ToString() => Value.Title();
+    }
+
     public MainWindow()
     {
         Text = "Однопросмотровый ассемблер в перемещаемом формате (ЛР 5)";
@@ -53,9 +58,9 @@ public sealed class MainWindow : Form
         _samples.Items.AddRange(Samples.All.Keys.Cast<object>().ToArray());
         _samples.SelectedIndex = 0;
         _samples.DropDownWidth = 500;
-        _mode.DataSource = Enum.GetValues<AddressingMode>().Select(mode => new { Value = mode, Text = mode.Title() }).ToList();
-        _mode.DisplayMember = "Text";
-        _mode.ValueMember = "Value";
+        // Items are available during construction, before WinForms creates a binding context.
+        _mode.Items.AddRange(Enum.GetValues<AddressingMode>().Select(mode => new ModeOption(mode)).ToArray());
+        _mode.SelectedIndex = 0;
 
         var columns = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
@@ -188,7 +193,7 @@ public sealed class MainWindow : Form
         {
             _assembler.SetCommands(TableInput.ReadCommands(ReadRows(_commands)));
             _sourceRowIndices = _assembler.ResetFromTable(ReadRows(_source)).ToList();
-            _assembler.SetAddressingMode((AddressingMode)_mode.SelectedValue!);
+            _assembler.SetAddressingMode(((ModeOption)_mode.SelectedItem!).Value);
         }
         catch (AssemblerException ex)
         {
