@@ -300,7 +300,7 @@ public static class Samples
         ["Ошибка: внешнее имя из EXTDEF не определено"] = UndefinedExternalNameSample,
         ["Ошибка: внешняя ссылка в [ ]"] = RelativeExternalReferenceSample,
         ["Ошибка: метка совпадает с внешней ссылкой"] = ExternalReferenceLabelSample,
-        ["Ошибка: одно внешнее имя экспортируют две секции"] = DuplicateExportSample,
+        ["Одно внешнее имя в двух секциях (без ошибок)"] = DuplicateExportSample,
         ["Ошибка: повторное имя секции"] = DuplicateSectionSample,
         ["Ошибка при завершении секции: метка другой секции без EXTREF"] = CrossSectionSample,
         ["Ошибка при завершении секции: метка не определена"] = UndefinedLabelSample,

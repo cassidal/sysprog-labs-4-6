@@ -44,7 +44,6 @@ class Assembler {
     private val completedCode = mutableListOf<String>()
     private val declaredExternalNames = mutableListOf<String>()
     private val declaredExternalReferences = mutableListOf<String>()
-    private val exportedNames = mutableSetOf<String>()
     private val externalReferences = mutableListOf<String>()
     private val externalReferenceSections = mutableListOf<String>()
     private var sectionRelocationsFrom = 0
@@ -96,10 +95,14 @@ class Assembler {
         }
         for (name in declaredExternalReferences)
             records.add("R " + name)
+        val hasEndRecord = objectCode.last().startsWith("E ")
+        val textEnd = if (hasEndRecord) objectCode.size - 1 else objectCode.size
+        records.addAll(objectCode.subList(1, textEnd))
         for (entry in relocationTable.subList(sectionRelocationsFrom, relocationTable.size))
             records.add("M " + hex(entry.address, 6)
                     + (if (entry.externalReference == null) "" else " " + entry.externalReference))
-        records.addAll(objectCode.subList(1, objectCode.size))
+        if (hasEndRecord)
+            records.add(objectCode.last())
         return records
     }
 
@@ -171,7 +174,6 @@ class Assembler {
         completedCode.clear()
         declaredExternalNames.clear()
         declaredExternalReferences.clear()
-        exportedNames.clear()
         externalReferences.clear()
         externalReferenceSections.clear()
         sectionRelocationsFrom = 0
@@ -338,13 +340,10 @@ class Assembler {
                 throw error("Имя " + name + " уже объявлено в EXTREF", text)
             if (!seen.add(name))
                 throw error("Имя " + name + " уже объявлено в " + line.command, text)
-            if (line.command.equals("EXTDEF") && exportedNames.contains(name))
-                throw error("Внешнее имя " + name + " уже экспортируется другой секцией", text)
         }
         for (name in names) {
             if (line.command.equals("EXTDEF")) {
                 declaredExternalNames.add(name)
-                exportedNames.add(name)
                 var symbol = Symbol(name, currentSection)
                 symbol.external = true
                 symbolTable.put(symbolKey(name), symbol)

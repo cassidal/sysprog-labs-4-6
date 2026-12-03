@@ -55,7 +55,6 @@ public class Assembler
     private readonly List<string> completedCode = new();
     private readonly List<string> declaredExternalNames = new();
     private readonly List<string> declaredExternalReferences = new();
-    private readonly HashSet<string> exportedNames = new();
     private readonly List<string> externalReferences = new();
     private readonly List<string> externalReferenceSections = new();
     private int sectionRelocationsFrom;
@@ -103,9 +102,12 @@ public class Assembler
             records.Add("D " + name + " " + (symbol.Address == null ? UnresolvedOperand : Hex(symbol.Address.Value, 6)));
         }
         foreach (var name in declaredExternalReferences) records.Add("R " + name);
+        var hasEndRecord = objectCode[^1].StartsWith("E ", StringComparison.Ordinal);
+        var textEnd = hasEndRecord ? objectCode.Count - 1 : objectCode.Count;
+        records.AddRange(objectCode.GetRange(1, textEnd - 1));
         foreach (var entry in relocationTable.Skip(sectionRelocationsFrom))
             records.Add("M " + Hex(entry.Address, 6) + (entry.ExternalReference == null ? "" : " " + entry.ExternalReference));
-        records.AddRange(objectCode.Skip(1));
+        if (hasEndRecord) records.Add(objectCode[^1]);
         return records;
     }
 
@@ -154,7 +156,6 @@ public class Assembler
         completedCode.Clear();
         declaredExternalNames.Clear();
         declaredExternalReferences.Clear();
-        exportedNames.Clear();
         externalReferences.Clear();
         externalReferenceSections.Clear();
         sectionRelocationsFrom = 0;
@@ -339,15 +340,12 @@ public class Assembler
                 throw Error("Имя " + name + " уже объявлено в EXTREF", text);
             if (!seen.Add(name))
                 throw Error("Имя " + name + " уже объявлено в " + line.Command, text);
-            if (line.Command == "EXTDEF" && exportedNames.Contains(name))
-                throw Error("Внешнее имя " + name + " уже экспортируется другой секцией", text);
         }
         foreach (string name in names)
         {
             if (line.Command == "EXTDEF")
             {
                 declaredExternalNames.Add(name);
-                exportedNames.Add(name);
                 Symbol? symbol = new Symbol(name, currentSection);
                 symbol.External = true;
                 symbolTable.Add(SymbolKey(name), symbol);

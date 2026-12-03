@@ -298,7 +298,7 @@ object Samples {
         "Ошибка: внешнее имя из EXTDEF не определено" to UNDEFINED_EXTERNAL_NAME_SAMPLE,
         "Ошибка: внешняя ссылка в [ ]" to RELATIVE_EXTERNAL_REFERENCE_SAMPLE,
         "Ошибка: метка совпадает с внешней ссылкой" to EXTERNAL_REFERENCE_LABEL_SAMPLE,
-        "Ошибка: одно внешнее имя экспортируют две секции" to DUPLICATE_EXPORT_SAMPLE,
+        "Одно внешнее имя в двух секциях (без ошибок)" to DUPLICATE_EXPORT_SAMPLE,
         "Ошибка: повторное имя секции" to DUPLICATE_SECTION_SAMPLE,
         "Ошибка при завершении секции: метка другой секции без EXTREF" to CROSS_SECTION_SAMPLE,
         "Ошибка при завершении секции: метка не определена" to UNDEFINED_LABEL_SAMPLE,
